@@ -24,6 +24,11 @@ import codeRunnerModule from './codeRunner.js';
 import slashCommands, { initSlashCommands, isCommand, handleSlashCommand, handleSetupInput, handleSetupWizard, typewriterInto } from './slashCommands.js';
 import createResearchSynapse from './researchSynapse.js';
 import { createStreamRenderer } from './streamingRenderer.js';
+import {
+  MIN_REPLY_AFTER_THINKING_CHARS,
+  resolveThinkingStallPolicy,
+  THINKING_ONLY_TIMEOUT_MS,
+} from './model/modelStreamQuirks.js';
   const RESEARCH_TIMEOUT_MS = 360000;
   const DEFAULT_TIMEOUT_MS = 120000;
   const RESEARCH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>';
@@ -40,6 +45,12 @@ import { createStreamRenderer } from './streamingRenderer.js';
   let _stallWatchdog = null;
   let _stallBannerShown = false;
   const STALL_THRESHOLD_MS = 60000;
+  // Universal thinking-only stall (see model/modelStreamQuirks.js)
+  let _activeStreamModel = '';
+  let _watchdogRoundText = '';
+  let _thinkingClosedAt = 0;
+  let _streamHadToolStart = false;
+  let _thinkingStallNudgeDone = false;
   let _sendInFlight = false;   // covers the window from click → streaming start
   let _displayOverride = null; // Override visible user bubble text (hides injected prompts)
   let _hideUserBubble = false; // Skip user bubble entirely (e.g. continue after stop)
@@ -600,7 +611,12 @@ import { createStreamRenderer } from './streamingRenderer.js';
     // Reset tracking variables at start
     currentAccumulated = '';
     currentHolder = null;
-    
+    _activeStreamModel = sessionModule.getCurrentModel?.() || '';
+    _watchdogRoundText = '';
+    _thinkingClosedAt = 0;
+    _streamHadToolStart = false;
+    _thinkingStallNudgeDone = false;
+
     try {
       // Re-enable auto-scroll when user sends a message
       uiModule.setAutoScroll(true);
@@ -1397,6 +1413,7 @@ import { createStreamRenderer } from './streamingRenderer.js';
                   _replyElDone.className = 'live-reply-content';
                   _streamElDone.appendChild(_replyElDone);
                 }
+                _thinkingClosedAt = Date.now();
               }
               // Normal foreground completion — metrics will be displayed in the final render block below
               break;
@@ -1437,6 +1454,7 @@ import { createStreamRenderer } from './streamingRenderer.js';
                 const wasEmpty = !accumulated;
                 accumulated += _delta;
                 roundText += _delta;
+                _watchdogRoundText = roundText;
                 currentAccumulated = accumulated; // Update global tracker
                 // First token arrived — switch stop button from processing to streaming
                 if (wasEmpty && submitBtn && !_isBg) {
@@ -1663,6 +1681,7 @@ import { createStreamRenderer } from './streamingRenderer.js';
 
                   // Render any reply text that arrived with the closing </think> token
                   _renderStream();
+                  _thinkingClosedAt = Date.now();
                 } else {
                   // Normal streaming
                   if (spinner && spinner.element) spinner.destroy();
@@ -1996,6 +2015,7 @@ import { createStreamRenderer } from './streamingRenderer.js';
                   holder._requestedModel = metrics.requested_model || holder._requestedModel || modelName;
                   holder._actualModel = metrics.model || holder._actualModel || holder._requestedModel;
                 }
+                if (metrics?.model) _activeStreamModel = metrics.model;
                 if (_isBg) {
                   var bgM = _backgroundStreams.get(streamSessionId);
                   if (bgM) bgM.metrics = json.data;
@@ -2010,6 +2030,7 @@ import { createStreamRenderer } from './streamingRenderer.js';
 
               } else if (json.type === 'tool_start') {
                 if (_isBg) continue;
+                _streamHadToolStart = true;
                 _cancelThinkingTimer();
                 _removeThinkingSpinner();
                 // Force-close thinking if still open — tools are real content, not thinking
@@ -2489,6 +2510,8 @@ import { createStreamRenderer } from './streamingRenderer.js';
                 box.appendChild(newWrap);
                 roundHolder = newWrap;
                 roundText = '';
+                _watchdogRoundText = '';
+                _thinkingClosedAt = 0;
                 // Destroy any previous spinner before creating new one
                 if (spinner && spinner.element) spinner.destroy();
                 // Show spinner while waiting for text (skip for research — has its own progress)
@@ -2527,6 +2550,8 @@ import { createStreamRenderer } from './streamingRenderer.js';
                 // Reset round bubble state so the teacher's first text starts a new bubble
                 roundHolder = null;
                 roundText = '';
+                _watchdogRoundText = '';
+                _thinkingClosedAt = 0;
                 roundFinalized = false;
                 currentToolBubble = null;
                 uiModule.scrollHistory();
@@ -2924,6 +2949,11 @@ import { createStreamRenderer } from './streamingRenderer.js';
 
         if (currentAbort && currentAbort.signal.aborted) {
           const abortReason = currentAbort._reason || '';
+          // Thinking-stall/nudge paths render inline and already stopped the stream.
+          if (abortReason === 'thinking_stall' || abortReason === 'thinking_nudge') {
+            currentAbort = null;
+            return;
+          }
           // Timeout-triggered aborts should remain visible instead of disappearing.
           if (timedOut || abortReason === 'timeout') {
             const timeoutMsg = _isAgent
@@ -3280,16 +3310,154 @@ import { createStreamRenderer } from './streamingRenderer.js';
     box.appendChild(bar);
     if (uiModule.scrollHistory) uiModule.scrollHistory();
   }
-  function _startStallWatchdog() {
-    // Disabled: the server-side stall detector / auto-continue (agent
-    // loop-breaker) handles quiet/stalled streams now, so the manual
-    // "Quiet for Nm — still working?" banner is redundant (and annoying).
+  function _replyLenAfterThinking(text) {
+    const closeRe = /<\/(?:think(?:ing)?|thought)>|<channel\|>/gi;
+    let match = null;
+    let last = null;
+    while ((match = closeRe.exec(text || '')) !== null) last = match;
+    const reply = last
+      ? (text || '').slice(last.index + last[0].length).trim()
+      : (text || '').trim();
+    return reply.replace(/<[^>]*>/g, '').trim().length;
+  }
+
+  function _activeStreamModelName() {
+    return _activeStreamModel || sessionModule.getCurrentModel?.() || '';
+  }
+
+  function _tryThinkingOnlyNudge(holder, accumulated, sessionId) {
+    if (_autoNudges >= _AUTO_NUDGE_CAP) return false;
+    _autoNudges++;
+    if (holder && accumulated) {
+      holder.dataset.raw = accumulated;
+      try {
+        holder.querySelector('.body').innerHTML =
+          markdownModule.processWithThinking(markdownModule.squashOutsideCode(accumulated));
+      } catch (_) {}
+    }
+    _pendingContinue = holder || null;
+    _hideUserBubble = true;
+    _autoContinuePending = true;
+    const _abandon = () => {
+      _pendingContinue = null;
+      _hideUserBubble = false;
+      _autoContinuePending = false;
+    };
+    // Stop the hung stream before re-sending — the submit button is "Stop"
+    // while streaming, so we must abort first or the click would cancel.
+    if (isStreaming && currentAbort) {
+      currentAbort._reason = 'thinking_nudge';
+      abortCurrentRequest(true);
+      isStreaming = false;
+      const submitBtn = document.querySelector('.send-btn');
+      if (submitBtn) updateSubmitButton('idle', submitBtn);
+    }
+    setTimeout(() => {
+      if (sessionId && sessionModule.getCurrentSessionId() !== sessionId) { _abandon(); return; }
+      const msgInput = uiModule.el('message');
+      const sb = document.querySelector('.send-btn');
+      if (!msgInput || !sb) { _abandon(); return; }
+      msgInput.value = (
+        'You finished reasoning but did not call any tools or write a reply. '
+        + 'Emit the actual tool call now (function calling or a ```tool fence), '
+        + 'or write your answer to the user — do not restate the plan.'
+      );
+      sb.click();
+    }, 300);
+    return true;
+  }
+
+  function _renderThinkingStallError(holder, secs) {
+    const body = holder?.querySelector('.body');
+    if (!body || body.querySelector('.thinking-stall-error')) return;
+    const note = document.createElement('div');
+    note.className = 'stopped-indicator thinking-stall-error';
+    const label = document.createElement('span');
+    label.style.color = 'var(--color-error)';
+    label.textContent = (
+      `[Model stalled after reasoning (${secs}s with no reply or tool call). `
+      + 'Try Continue, switch model, or rephrase.]'
+    );
+    note.appendChild(label);
+    const continueBtn = document.createElement('button');
+    continueBtn.className = 'continue-btn';
+    continueBtn.title = 'Continue';
+    continueBtn.textContent = '\u25B8';
+    continueBtn.addEventListener('click', () => {
+      note.remove();
+      _pendingContinue = holder;
+      _hideUserBubble = true;
+      const mi = uiModule.el('message');
+      if (mi) {
+        mi.value = (
+          'You finished reasoning but did not reply or call tools. '
+          + 'Answer the user now or emit the tool call.'
+        );
+        document.querySelector('.send-btn')?.click();
+      }
+    });
+    note.appendChild(continueBtn);
+    body.appendChild(note);
+    if (uiModule.scrollHistory) uiModule.scrollHistory();
+  }
+
+  function _handleThinkingStallTimeout(policy, sessionId) {
     if (_stallWatchdog) { clearInterval(_stallWatchdog); _stallWatchdog = null; }
     _removeStallBanner();
+    const secs = Math.round((policy.timeoutMs || THINKING_ONLY_TIMEOUT_MS) / 1000);
+    const holder = currentHolder;
+    const accumulated = currentAccumulated;
+    if (holder) {
+      if (accumulated) {
+        holder.dataset.raw = accumulated;
+        try {
+          holder.querySelector('.body').innerHTML =
+            markdownModule.processWithThinking(markdownModule.squashOutsideCode(accumulated));
+        } catch (_) {}
+      }
+      _renderThinkingStallError(holder, secs);
+    }
+    if (sessionId && sessionModule.markStreamComplete) {
+      try { sessionModule.markStreamComplete(sessionId); } catch (_) {}
+    }
+    if (currentAbort) currentAbort._reason = 'thinking_stall';
+    abortCurrentRequest(true);
+    isStreaming = false;
+    const submitBtn = document.querySelector('.send-btn');
+    if (submitBtn) updateSubmitButton('idle', submitBtn);
+    _thinkingClosedAt = 0;
+    _thinkingStallNudgeDone = false;
+  }
+
+  function _startStallWatchdog() {
+    if (_stallWatchdog) { clearInterval(_stallWatchdog); _stallWatchdog = null; }
+    _removeStallBanner();
+    const sessionId = sessionModule.getCurrentSessionId?.();
+    _stallWatchdog = setInterval(() => {
+      if (!isStreaming) { _stopStallWatchdog(); return; }
+      if (_streamHadToolStart) return;
+      if (!_thinkingClosedAt) return;
+      const replyLen = _replyLenAfterThinking(_watchdogRoundText);
+      if (replyLen >= MIN_REPLY_AFTER_THINKING_CHARS) return;
+      const policy = resolveThinkingStallPolicy(_activeStreamModelName());
+      const elapsed = Date.now() - _thinkingClosedAt;
+      if (elapsed >= policy.timeoutMs) {
+        _handleThinkingStallTimeout(policy, sessionId);
+        return;
+      }
+      if (!_thinkingStallNudgeDone
+          && elapsed >= policy.nudgeMs
+          && policy.autoContinueOnThinkingOnly
+          && _tryThinkingOnlyNudge(currentHolder, currentAccumulated, sessionId)) {
+        _thinkingStallNudgeDone = true;
+      }
+    }, 1000);
   }
   function _stopStallWatchdog() {
     if (_stallWatchdog) { clearInterval(_stallWatchdog); _stallWatchdog = null; }
     _removeStallBanner();
+    _thinkingClosedAt = 0;
+    _thinkingStallNudgeDone = false;
   }
 
   /** Show a "Cancelled by user" record in `holder` and persist an empty
